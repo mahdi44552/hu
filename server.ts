@@ -8,6 +8,10 @@ const CORS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
+// کش ۵ دقیقه‌ای فایل‌های استاتیک (HTML/CSS/JS) در رم سرور برای جلوگیری از گیر کردن انتقال
+const staticCache = new Map<string, { body: Uint8Array; type: string; ts: number }>();
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
 function safeClose(ws: WebSocket, code?: number, reason?: string) {
   try {
     const valid = code && (code === 1000 || (code >= 3000 && code <= 4999));
@@ -20,6 +24,7 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
   try {
     const url = new URL(req.url);
 
+    // ۱. پل WebSocket برای مکالمه زنده با J.A.R.V.I.S
     if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const { socket: client, response } = Deno.upgradeWebSocket(req);
       client.binaryType = "arraybuffer";
@@ -48,45 +53,72 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       return response;
     }
 
+    // ۲. پاسخ CORS
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS });
     }
 
     const isBackend = url.pathname.startsWith("/api/") || url.pathname.startsWith("/webhook/");
-    const targetHost = isBackend ? BACKEND_HOST : FRONTEND_HOST;
-    const targetUrl = `https://${targetHost}${url.pathname}${url.search}`;
 
-    const headers = new Headers(req.headers);
-    headers.set("host", targetHost);
-    headers.delete("cf-connecting-ip");
-    headers.delete("x-forwarded-for");
-    headers.delete("x-forwarded-host");
-    headers.delete("accept-encoding");
-    headers.delete("if-none-match");
-    headers.delete("if-modified-since");
-
-    const init: RequestInit = { method: req.method, headers, redirect: "follow" };
-    if (!["GET", "HEAD"].includes(req.method)) init.body = req.body;
-
-    const res = await fetch(targetUrl, init);
-    const respHeaders = new Headers(res.headers);
-    respHeaders.delete("content-encoding");
-    respHeaders.delete("content-length");
-    respHeaders.delete("etag");
+    // ۳. درخواست‌های بک‌اند (/api و /webhook) با هدرهای تمیز
     if (isBackend) {
-      Object.entries(CORS).forEach(([k, v]) => respHeaders.set(k, v));
+      const targetUrl = `https://${BACKEND_HOST}${url.pathname}${url.search}`;
+      const outHeaders = new Headers();
+      const auth = req.headers.get("authorization");
+      const ct = req.headers.get("content-type");
+      if (auth) outHeaders.set("authorization", auth);
+      if (ct) outHeaders.set("content-type", ct);
+
+      const init: RequestInit = { method: req.method, headers: outHeaders, redirect: "follow" };
+      if (!["GET", "HEAD"].includes(req.method)) init.body = await req.arrayBuffer();
+
+      const res = await fetch(targetUrl, init);
+      const data = new Uint8Array(await res.arrayBuffer());
+      const respHeaders = new Headers(CORS);
+      respHeaders.set("content-type", res.headers.get("content-type") || "application/json");
+      respHeaders.set("content-length", String(data.byteLength));
+      return new Response(data, { status: res.status, headers: respHeaders });
     }
 
-    if (url.pathname === "/js/core/api.js" && res.status === 200) {
+    // ۴. فایل‌های ظاهر پلنر (HTML / CSS / JS) با بافر کامل و کش رم
+    const cacheKey = url.pathname;
+    const hit = staticCache.get(cacheKey);
+    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) {
+      return new Response(hit.body, {
+        status: 200,
+        headers: {
+          "content-type": hit.type,
+          "content-length": String(hit.body.byteLength),
+          "cache-control": cacheKey === "/sw.js" ? "no-store" : "public, max-age=300",
+        },
+      });
+    }
+
+    const targetUrl = `https://${FRONTEND_HOST}${url.pathname}${url.search}`;
+    const res = await fetch(targetUrl, { redirect: "follow" });
+    const rawBuf = new Uint8Array(await res.arrayBuffer());
+    const contentType = res.headers.get("content-type") || "application/octet-stream";
+
+    let finalBody = rawBuf;
+    if (cacheKey === "/js/core/api.js" && res.status === 200) {
       const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || url.host;
       const publicOrigin = `https://${host}`;
-      const text = (await res.text()).replaceAll(`https://${BACKEND_HOST}`, publicOrigin);
-      respHeaders.set("cache-control", "no-store");
-      return new Response(text, { status: 200, headers: respHeaders });
+      const text = new TextDecoder().decode(rawBuf).replaceAll(`https://${BACKEND_HOST}`, publicOrigin);
+      finalBody = new TextEncoder().encode(text);
     }
 
-    const body = [101, 204, 205, 304].includes(res.status) ? null : res.body;
-    return new Response(body, { status: res.status, statusText: res.statusText, headers: respHeaders });
+    if (res.status === 200) {
+      staticCache.set(cacheKey, { body: finalBody, type: contentType, ts: Date.now() });
+    }
+
+    return new Response(finalBody, {
+      status: res.status,
+      headers: {
+        "content-type": contentType,
+        "content-length": String(finalBody.byteLength),
+        "cache-control": cacheKey === "/sw.js" ? "no-store" : "public, max-age=300",
+      },
+    });
   } catch (err) {
     return new Response(JSON.stringify({ ok: false, error: String(err) }), {
       status: 502,
