@@ -1,4 +1,4 @@
-import base64
+﻿import base64
 import json
 import os
 import subprocess
@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import matplotlib.image as mpimg
+import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fsrs import Card, Rating, Scheduler
 from pydantic import BaseModel
 
-app = FastAPI(title="Life OS Cloud Brain", version="1.1.0")
+app = FastAPI(title="Life OS Cloud Brain", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,6 +26,220 @@ app.add_middleware(
 
 SECRET = os.environ.get("LIFE_OS_BRAIN_SECRET", "1234").strip()
 TEMP_FSRS_PATH = Path("/tmp/lifeos_fsrs_cache.json")
+
+# Pre-bundled scientific & complex-analysis helper toolkit (auto-available as `lm`)
+LIFEOS_MATH_SOURCE = r"""
+import numpy as np
+import sympy as sp
+import matplotlib.pyplot as plt
+from matplotlib.colors import hsv_to_rgb
+
+
+def domain_color(
+    func,
+    xlim=(-3.0, 3.0),
+    ylim=(-3.0, 3.0),
+    res=520,
+    title="Complex Domain Coloring",
+    poles=None,
+    zeros=None,
+    contour=None,
+    show_grid=True,
+):
+    x = np.linspace(xlim[0], xlim[1], res)
+    y = np.linspace(ylim[0], ylim[1], res)
+    X, Y = np.meshgrid(x, y)
+    Z = X + 1j * Y
+
+    with np.errstate(all="ignore"):
+        W = np.asarray(func(Z), dtype=np.complex128)
+        mag = np.abs(W)
+        arg = np.angle(W)
+
+    bad = ~np.isfinite(mag)
+    mag_safe = np.where(bad, 1e6, np.clip(mag, 0.0, 1e6))
+    arg_safe = np.where(np.isfinite(arg), arg, 0.0)
+
+    # Phase -> Hue [0, 1]
+    H = np.clip((arg_safe + np.pi) / (2.0 * np.pi), 0.0, 1.0)
+    # Smooth arctan lightness: |w|=0 -> dark, |w|=1 -> vivid, |w|->inf -> white
+    L = (2.0 / np.pi) * np.arctan(mag_safe)
+    # Modulus & phase contour lines for engineering readability
+    log_m = np.log2(np.clip(mag_safe, 1e-12, 1e12))
+    mod_rings = 0.86 + 0.14 * np.cos(2.0 * np.pi * log_m)
+
+    V = np.where(L <= 0.5, 2.0 * L, 1.0) * mod_rings
+    S = np.where(L <= 0.5, 0.96, 2.0 * (1.0 - L) * 0.96)
+
+    # Overflow / essential-singularity blowup -> bright soft glow instead of black NaN
+    S = np.where(bad, 0.12, S)
+    V = np.where(bad, 0.94, V)
+
+    hsv = np.stack([H, np.clip(S, 0.0, 1.0), np.clip(V, 0.0, 1.0)], axis=-1)
+    rgb = hsv_to_rgb(hsv)
+
+    fig, ax = plt.subplots(figsize=(6.8, 5.6), facecolor="#0b0f19")
+    ax.set_facecolor("#0b0f19")
+    ax.imshow(
+        rgb,
+        origin="lower",
+        extent=[xlim[0], xlim[1], ylim[0], ylim[1]],
+        aspect="equal",
+        interpolation="bilinear",
+    )
+
+    ax.axhline(0, color="#ffffff", alpha=0.35, linewidth=0.9, linestyle="--")
+    ax.axvline(0, color="#ffffff", alpha=0.35, linewidth=0.9, linestyle="--")
+    if show_grid:
+        ax.grid(True, color="#ffffff", alpha=0.14, linewidth=0.5)
+
+    if contour is not None:
+        c = np.asarray(contour, dtype=np.complex128)
+        ax.plot(c.real, c.imag, color="#ffffff", linewidth=2.2, linestyle="-", label="Contour C")
+
+    if poles:
+        px = [complex(p).real for p in poles]
+        py = [complex(p).imag for p in poles]
+        ax.scatter(px, py, marker="x", s=95, linewidths=2.4, color="#ff4d6d", zorder=6, label="Poles / Singularities")
+
+    if zeros:
+        zx = [complex(z0).real for z0 in zeros]
+        zy = [complex(z0).imag for z0 in zeros]
+        ax.scatter(zx, zy, marker="o", s=70, facecolors="none", edgecolors="#38bdf8", linewidths=2.0, zorder=6, label="Zeros")
+
+    # Compact phase legend bar
+    sm = plt.cm.ScalarMappable(cmap="hsv", norm=plt.Normalize(vmin=-np.pi, vmax=np.pi))
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.042, pad=0.03)
+    cbar.set_ticks([-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi])
+    cbar.set_ticklabels([r"$-\pi$", r"$-\pi/2$", "0", r"$\pi/2$", r"$\pi$"])
+    cbar.ax.tick_params(colors="#cbd5e1", labelsize=9)
+    cbar.set_label("Phase arg(f(z))", color="#cbd5e1", fontsize=9)
+
+    ax.set_title(title, color="#f8fafc", fontsize=12, pad=10)
+    ax.set_xlabel("Re(z)", color="#cbd5e1")
+    ax.set_ylabel("Im(z)", color="#cbd5e1")
+    ax.tick_params(colors="#cbd5e1")
+    if poles or zeros or contour is not None:
+        ax.legend(loc="upper right", facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc", fontsize=8.5)
+
+    plt.tight_layout()
+    return fig, ax
+
+
+def residue_report(expr_str, var="z"):
+    z = sp.Symbol(var)
+    w = sp.Symbol("w")
+    expr = sp.sympify(expr_str, locals={var: z, "sin": sp.sin, "cos": sp.cos, "exp": sp.exp, "log": sp.log, "pi": sp.pi, "I": sp.I})
+
+    g = expr.subs(z, 1 / w)
+    res_inf = sp.simplify(sp.residue(-g / (w ** 2), w, 0))
+    c_minus_1 = sp.simplify(-res_inf)
+
+    try:
+        laurent_w = sp.series(g, w, 0, 6).removeO()
+        laurent_inf = laurent_w.subs(w, 1 / z)
+    except Exception:
+        laurent_inf = "Unavailable"
+
+    print("=== SYMPY VERIFIED RESIDUE REPORT ===")
+    print(f"f({var}) =", expr)
+    print(f"Laurent expansion near infinity: {laurent_inf}")
+    print(f"Coefficient c_(-1) of 1/{var} near infinity = {c_minus_1}")
+    print(f"Res(f, infinity) = -c_(-1) = {res_inf}")
+    print(f"Counterclockwise integral (1/(2*pi*i)) * oint_{{|{var}|=R}} f({var}) d{var} = +c_(-1) = {c_minus_1}")
+
+    finite_residues = {}
+    try:
+        denom = sp.fraction(sp.together(expr))[1]
+        cand = list(sp.solve(denom, z))
+        for p in cand[:8]:
+            try:
+                r = sp.simplify(sp.residue(expr, z, p))
+                finite_residues[str(p)] = str(r)
+                print(f"Res(f, {var}={p}) = {r}")
+            except Exception as e:
+                print(f"Res(f, {var}={p}) = [non-elementary / essential: {e}]")
+    except Exception:
+        pass
+
+    return {
+        "expr": str(expr),
+        "laurent_inf": str(laurent_inf),
+        "c_minus_1": str(c_minus_1),
+        "res_infinity": str(res_inf),
+        "finite_residues": finite_residues,
+    }
+
+
+def fourier_series_plot(expr_str, L=np.pi, terms_list=(1, 3, 10), title="Fourier Series Approximation"):
+    x = sp.Symbol("x", real=True)
+    L_sp = sp.nsimplify(L)
+    expr = sp.sympify(expr_str, locals={"x": x, "pi": sp.pi, "Abs": sp.Abs})
+    fs = sp.fourier_series(expr, (x, -L_sp, L_sp))
+
+    xs = np.linspace(-float(L), float(L), 600)
+    f_num = sp.lambdify(x, expr, "numpy")
+    y_true = np.broadcast_to(np.asarray(f_num(xs), dtype=float), xs.shape)
+
+    fig, ax = plt.subplots(figsize=(7.2, 4.2), facecolor="#0b0f19")
+    ax.set_facecolor("#0b0f19")
+    ax.plot(xs, y_true, color="#f8fafc", linewidth=2.2, linestyle="--", label="Original f(x)")
+
+    colors = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24"]
+    for idx, n in enumerate(terms_list):
+        trunc = fs.truncate(n)
+        t_num = sp.lambdify(x, trunc, "numpy")
+        yt = np.broadcast_to(np.asarray(t_num(xs), dtype=float), xs.shape)
+        ax.plot(xs, yt, color=colors[idx % len(colors)], linewidth=1.8, label=f"N = {n}")
+
+    ax.set_title(title, color="#f8fafc")
+    ax.set_xlabel("x", color="#cbd5e1")
+    ax.set_ylabel("f(x)", color="#cbd5e1")
+    ax.tick_params(colors="#cbd5e1")
+    ax.grid(True, alpha=0.2, color="#64748b")
+    ax.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc")
+    plt.tight_layout()
+
+    print("a0 =", sp.simplify(fs.a0))
+    print("First 4 terms =", fs.truncate(4))
+    return fig, ax, fs
+"""
+
+
+def audit_plot_png(png_path: Path) -> Dict[str, Any]:
+    try:
+        img = mpimg.imread(str(png_path))
+        if img.ndim == 2:
+            rgb = np.stack([img, img, img], axis=-1)
+        else:
+            rgb = img[:, :, :3].astype(np.float32)
+        if rgb.max() > 1.5:
+            rgb = rgb / 255.0
+
+        h, w, _ = rgb.shape
+        inner = rgb[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+        std = float(np.std(inner))
+        pure_black_pct = float(np.mean(np.max(inner, axis=2) < 0.025) * 100.0)
+        pure_white_pct = float(np.mean(np.min(inner, axis=2) > 0.975) * 100.0)
+
+        warning = None
+        if std < 0.015:
+            warning = "PLOT_BLANK_OR_FLAT_FIX_CODE"
+        elif pure_black_pct > 82.0:
+            warning = "PLOT_MOSTLY_BLACK_NAN_OR_OVERFLOW_USE_LM_DOMAIN_COLOR"
+        elif pure_white_pct > 96.0:
+            warning = "PLOT_MOSTLY_WHITE_EMPTY_CHECK_LIMITS"
+
+        return {
+            "ok": warning is None,
+            "std": round(std, 4),
+            "pure_black_pct": round(pure_black_pct, 1),
+            "pure_white_pct": round(pure_white_pct, 1),
+            "warning": warning,
+        }
+    except Exception as e:
+        return {"ok": True, "warning": None, "audit_error": str(e)}
 
 
 def verify_auth(authorization: Optional[str] = Header(default=None)):
@@ -57,8 +273,8 @@ class FsrsReviewReq(BaseModel):
     topic_id: str
     title: str = ""
     course: str = "عمومی"
-    rating: int = 3  # 1=Again, 2=Hard, 3=Good, 4=Easy
-    card_state: Optional[Dict[str, Any]] = None  # Passed from D1 for permanent persistence
+    rating: int = 3
+    card_state: Optional[Dict[str, Any]] = None
 
 
 class FsrsDueReq(BaseModel):
@@ -86,7 +302,9 @@ def health():
     return {
         "ok": True,
         "engine": "life-os-cloud-brain",
+        "version": "1.2.0",
         "runtime": "render-docker-python",
+        "helpers": ["lm.domain_color", "lm.residue_report", "lm.fourier_series_plot"],
         "python": sys.version.split()[0],
         "utc": datetime.now(timezone.utc).isoformat(),
     }
@@ -99,21 +317,35 @@ def run_python(req: PythonReq):
 
     with tempfile.TemporaryDirectory(prefix="lifeos_py_") as tmpdir:
         tmp = Path(tmpdir)
+        helper_file = tmp / "lifeos_math.py"
         user_file = tmp / "user_script.py"
         runner_file = tmp / "runner.py"
         plots_dir = tmp / "plots"
         plots_dir.mkdir(exist_ok=True)
 
+        helper_file.write_text(LIFEOS_MATH_SOURCE, encoding="utf-8")
         user_file.write_text(req.code, encoding="utf-8")
+
         runner_code = f"""
-import os
+import os, sys
+sys.path.insert(0, {str(tmp)!r})
 os.environ["MPLBACKEND"] = "Agg"
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import sympy as sp
+import lifeos_math as lm
 plt.show = lambda *a, **kw: None
 
-ns = {{"__name__": "__main__"}}
+ns = {{
+    "__name__": "__main__",
+    "np": np,
+    "sp": sp,
+    "plt": plt,
+    "lm": lm,
+    "lifeos_math": lm,
+}}
 with open({str(user_file)!r}, "r", encoding="utf-8") as f:
     src = f.read()
 
@@ -135,7 +367,9 @@ plt.close("all")
                 timeout=timeout,
             )
             images = []
+            image_audit = []
             for p in sorted(plots_dir.glob("plot_*.png"))[:5]:
+                image_audit.append(audit_plot_png(p))
                 b64 = base64.b64encode(p.read_bytes()).decode("ascii")
                 images.append(f"data:image/png;base64,{b64}")
 
@@ -145,6 +379,7 @@ plt.close("all")
                 "stdout": proc.stdout[:12000],
                 "stderr": proc.stderr[:6000],
                 "images": images,
+                "image_audit": image_audit,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
         except subprocess.TimeoutExpired:
@@ -154,6 +389,7 @@ plt.close("all")
                 "stdout": "",
                 "stderr": f"Execution timed out after {timeout}s",
                 "images": [],
+                "image_audit": [],
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
