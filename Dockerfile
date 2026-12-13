@@ -1,6 +1,14 @@
-FROM denoland/deno:alpine
+FROM python:3.11-slim
+
 WORKDIR /app
-ENV DENO_DIR=/tmp/deno
-COPY server.ts .
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MPLBACKEND=Agg
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY main.py .
+
 EXPOSE 10000
-CMD ["run", "--allow-net", "--allow-env", "server.ts"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]
