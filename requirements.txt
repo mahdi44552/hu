@@ -8,3 +8,4 @@ pandas
 matplotlib
 scikit-learn
 fsrs
+pypdf
